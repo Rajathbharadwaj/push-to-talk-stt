@@ -11,7 +11,7 @@ import os
 import signal
 import sys
 from pathlib import Path
-from threading import Thread, Event
+from threading import Thread, Event, Lock
 
 import pyaudio
 from pynput import keyboard
@@ -35,6 +35,9 @@ class PushToTalk:
         self.stop_event = Event()
         self.record_thread = None
         self.audio = pyaudio.PyAudio()
+        self.last_toggle_time = 0
+        self.stream = None
+        self.stream_lock = Lock()
 
         if not WHISPER_CLI.exists():
             print(f"Error: whisper-cli not found at {WHISPER_CLI}")
@@ -46,7 +49,13 @@ class PushToTalk:
     def record_audio(self):
         """Record audio from microphone."""
         try:
-            stream = self.audio.open(
+            # Wait BEFORE opening the stream to avoid capturing old audio
+            import time
+            print("⏱️  Get ready...")
+            time.sleep(0.8)
+
+            # NOW open the stream - fresh audio only
+            self.stream = self.audio.open(
                 format=FORMAT,
                 channels=CHANNELS,
                 rate=SAMPLE_RATE,
@@ -54,15 +63,25 @@ class PushToTalk:
                 frames_per_buffer=CHUNK
             )
 
-            print("🎤 Recording... (press F7 to stop)")
+            print("🎤 Recording NOW - speak! (press F7 to stop)")
             self.audio_frames = []
 
             while not self.stop_event.is_set():
-                data = stream.read(CHUNK, exception_on_overflow=False)
-                self.audio_frames.append(data)
+                try:
+                    data = self.stream.read(CHUNK, exception_on_overflow=False)
+                    self.audio_frames.append(data)
+                except:
+                    break  # Stream was closed externally
 
-            stream.stop_stream()
-            stream.close()
+            # Clean up stream (thread-safe)
+            with self.stream_lock:
+                if self.stream:
+                    try:
+                        self.stream.stop_stream()
+                        self.stream.close()
+                    except:
+                        pass
+                    self.stream = None
 
         except Exception as e:
             print(f"Error: {e}")
@@ -108,24 +127,48 @@ class PushToTalk:
     def type_text(self, text):
         """Type the text into the active window."""
         if not text:
+            print("⚠️  No text to type (empty)")
             return
+
+        print(f"⌨️  Typing: '{text}'")
         try:
-            subprocess.run(['xdotool', 'type', '--clearmodifiers', '--', text], check=True)
+            # Use ydotool for Wayland with 0ms delay for instant typing
+            result = subprocess.run(
+                ['ydotool', 'type', '--key-delay', '0', text],
+                check=True,
+                capture_output=True,
+                text=True
+            )
+            print("✅ Typed successfully")
         except Exception as e:
-            print(f"Error typing: {e}")
+            print(f"❌ Error typing: {e}")
+            if hasattr(e, 'stderr'):
+                print(f"   stderr: {e.stderr}")
 
     def toggle_recording(self):
         """Toggle recording on/off."""
+        import time
+
+        # Debounce - ignore if pressed within 0.3 seconds
+        now = time.time()
+        if now - self.last_toggle_time < 0.3:
+            return
+        self.last_toggle_time = now
+
         if not self.is_recording:
             # Start recording
+            print("▶️  Starting recording...")
             self.is_recording = True
             self.stop_event.clear()
             self.record_thread = Thread(target=self.record_audio)
             self.record_thread.start()
         else:
             # Stop recording and transcribe
+            print("⏹️  Stopping recording...")
             self.is_recording = False
             self.stop_event.set()
+
+            # Let the recording thread close the stream naturally to avoid segfault
             self.record_thread.join(timeout=2)
 
             if not self.audio_frames:
