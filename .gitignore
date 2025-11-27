@@ -1,0 +1,13 @@
+# whisper.cpp build artifacts and models (large files)
+whisper.cpp/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+
+# Temp files
+*.wav
+*.tmp
